@@ -1,3 +1,4 @@
+import { toTranscript } from '../server/deepgram-result.js';
 import { createBlobUploadHandler, MAX_BLOB_UPLOAD_BYTES, MAX_DIRECT_UPLOAD_BYTES, mediaType } from '../server/deepgram-upload.js';
 
 const REQUEST_TIMEOUT_MS = 50_000;
@@ -41,78 +42,6 @@ async function readRequestBody(request, maximumBytes) {
   return Buffer.concat(chunks, size);
 }
 
-function hasTimeBounds({ start, end }) {
-  return Number.isFinite(start) && start >= 0 && Number.isFinite(end) && end >= start;
-}
-
-function speakerNumber(value) {
-  return Number.isInteger(value) && value >= 0 ? value : null;
-}
-
-function wordGroups(words, defaultSpeaker = null) {
-  const groups = [];
-  for (const word of words) {
-    const text = word.punctuated_word || word.word;
-    if (typeof text !== 'string' || !text.trim() || !hasTimeBounds(word)) continue;
-
-    const speaker = speakerNumber(word.speaker) ?? defaultSpeaker;
-    const last = groups.at(-1);
-    if (!last || speaker !== last.speaker || word.start - last.end > 0.8 || last.words.length >= 40) {
-      groups.push({ start: word.start, end: word.end, speaker, words: [text] });
-    } else {
-      last.end = Math.max(last.end, word.end);
-      last.words.push(text);
-    }
-  }
-  return groups.map(({ words: groupWords, ...group }) => ({
-    ...group,
-    text: groupWords.join(' ').replace(/(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}，。！？、]) (?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}，。！？、])/gu, ''),
-  }));
-}
-
-function toTranscript(payload) {
-  const channel = payload?.results?.channels?.[0];
-  const alternative = channel?.alternatives?.[0];
-  if (!alternative) return null;
-
-  const utterances = payload.results.utterances ?? [];
-  const turns = utterances.flatMap(utterance => {
-    const speaker = speakerNumber(utterance.speaker);
-    const words = utterance.words ?? [];
-    const hasMultipleSpeakers = words.some(word => speakerNumber(word.speaker) !== null && word.speaker !== speaker);
-    if (speaker !== null && !hasMultipleSpeakers && hasTimeBounds(utterance) && utterance.transcript?.trim()) {
-      return [{ start: utterance.start, end: utterance.end, text: utterance.transcript.trim(), speaker }];
-    }
-    return wordGroups(words, speaker);
-  });
-  const groups = (turns.length ? turns : wordGroups(alternative.words ?? [])).sort((a, b) => a.start - b.start);
-  if (!groups.length) return alternative.transcript?.trim() ? null : { segments: [] };
-
-  const speakers = new Map();
-  const segments = groups.map(({ start, end, text, speaker }, index) => {
-    const speakerId = speaker === null ? 'unassigned' : `speaker-${speaker}`;
-    if (!speakers.has(speakerId)) {
-      speakers.set(speakerId, {
-        id: speakerId,
-        name: speaker === null ? 'Unknown speaker' : `Speaker ${speaker + 1}`,
-        confirmed: false,
-      });
-    }
-    return { id: `asr-segment-${index}`, start, end, text, speakerId };
-  });
-  const segmentEnd = segments.reduce((latest, segment) => Math.max(latest, segment.end), 0);
-  const providerDuration = payload.metadata?.duration;
-  const detectedLanguage = channel.detected_language;
-  return {
-    segments,
-    speakers: [...speakers.values()],
-    engine: 'deepgram',
-    duration: Number.isFinite(providerDuration) ? Math.max(providerDuration, segmentEnd) : segmentEnd,
-    ...(typeof detectedLanguage === 'string' && detectedLanguage !== 'multi' ? { language: detectedLanguage } : {}),
-    timingSource: 'asr-word-timestamps',
-    diarizationStatus: segments.some(segment => segment.speakerId !== 'unassigned') ? 'completed' : 'not-run',
-  };
-}
 
 function providerError(status) {
   if (status === 429) return errorResponse(429, 'PROVIDER_BUSY', 'The transcription service is busy. Please try again shortly.');
@@ -150,6 +79,29 @@ async function transcribeRecording(recording, contentType, signal, apiKey, size)
   }
 }
 
+async function submitRecording(audioUrl, callbackUrl, apiKey) {
+  const url = new URL(LISTEN_URL);
+  url.searchParams.set('callback', callbackUrl);
+  url.searchParams.set('callback_method', 'post');
+  // Words already carry speaker/timing data. Avoid duplicating them in utterances
+  // so long recordings have smaller callbacks under Vercel's request-body limit.
+  url.searchParams.set('utterances', 'false');
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { Authorization: `Token ${apiKey}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ url: audioUrl }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(25_000),
+  });
+  if (!response.ok) {
+    const safe = await providerError(response.status).json();
+    return { error: safe.error };
+  }
+  const payload = await response.json();
+  if (typeof payload?.request_id !== 'string' || !payload.request_id) throw new Error('Missing request ID');
+  return { requestId: payload.request_id };
+}
+
 export default {
   async fetch(request) {
     const apiKey = process.env.DEEPGRAM_API_KEY?.trim();
@@ -158,6 +110,7 @@ export default {
     const blobConfigured = Boolean(token && cronSecret);
     const url = new URL(request.url);
     if (request.method === 'GET') {
+      if (url.searchParams.get('job') === '1') return uploads.status(request, { token });
       if (url.searchParams.get('cleanup') === '1') return uploads.cleanup(request, { token, cronSecret });
       const maxUploadBytes = apiKey && blobConfigured ? MAX_BLOB_UPLOAD_BYTES : MAX_DIRECT_UPLOAD_BYTES;
       return Response.json({ configured: Boolean(apiKey), maxUploadBytes }, { status: apiKey ? 200 : 503, headers: NO_STORE });
@@ -180,11 +133,12 @@ export default {
       } catch {
         return errorResponse(400, 'INVALID_ACTION', 'The upload action could not be read.');
       }
-      if (!apiKey && action?.action !== 'cancel') {
+      if (!apiKey && !['cancel', 'cancelJob'].includes(action?.action)) {
         return errorResponse(503, 'BACKEND_NOT_CONFIGURED', 'The transcription service is not connected yet.');
       }
       return uploads.handle(action, request, {
         token,
+        start: (audioUrl, callbackUrl) => submitRecording(audioUrl, callbackUrl, apiKey),
         transcribe: (recording, contentType, signal, size) => transcribeRecording(recording, contentType, signal, apiKey, size),
       });
     }

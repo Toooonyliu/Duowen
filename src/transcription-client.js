@@ -6,6 +6,9 @@ const DEFAULT_UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 const DEFAULT_READINESS_TIMEOUT_MS = 4 * 60 * 1000;
 const DEEPGRAM_DIRECT_UPLOAD_BYTES = 4 * 1024 * 1024;
+const DEEPGRAM_MAX_UPLOAD_BYTES = 1024 ** 3;
+const DEEPGRAM_UPLOAD_TIMEOUT_MS = 60 * 60 * 1000;
+const DEEPGRAM_PROCESSING_TIMEOUT_MS = 30 * 60 * 1000;
 let deepgramMaxUploadBytes = DEEPGRAM_DIRECT_UPLOAD_BYTES;
 
 function failure(message, code, name = 'Error') {
@@ -48,6 +51,9 @@ function runtimeConfiguration() {
     jobTimeoutMs: bounded(declared.transcriptionTimeoutMs, DEFAULT_JOB_TIMEOUT_MS, 1000, 4 * DEFAULT_JOB_TIMEOUT_MS),
     uploadTimeoutMs: bounded(declared.uploadTimeoutMs, DEFAULT_UPLOAD_TIMEOUT_MS, 1000, DEFAULT_JOB_TIMEOUT_MS),
     requestTimeoutMs: bounded(declared.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS, 1000, 60_000),
+    deepgramUploadTimeoutMs: bounded(declared.uploadTimeoutMs, DEEPGRAM_UPLOAD_TIMEOUT_MS, 1000, DEEPGRAM_UPLOAD_TIMEOUT_MS),
+    deepgramProcessingTimeoutMs: bounded(declared.transcriptionTimeoutMs, DEEPGRAM_PROCESSING_TIMEOUT_MS, 1000, DEFAULT_JOB_TIMEOUT_MS),
+    deepgramPollMs: bounded(declared.transcriptionPollMs, 5000, 500, 30_000),
     readinessTimeoutMs: bounded(declared.transcriptionReadinessTimeoutMs, DEFAULT_READINESS_TIMEOUT_MS, 1000, 5 * 60 * 1000),
     readinessPollMs: bounded(declared.transcriptionReadinessPollMs, 3000, 500, 10_000),
   };
@@ -74,7 +80,7 @@ function checkedJob(job) {
       typeof job.accessToken !== 'string' || !job.accessToken || /\s/.test(job.accessToken) || job.accessToken.length > 1024) {
     throw failure('The service did not return secure transcription job details. Please try again.', 'INVALID_JOB');
   }
-  return { id: job.id, accessToken: job.accessToken };
+  return { id: job.id, accessToken: job.accessToken, ...(job.engine === 'deepgram' ? { engine: 'deepgram' } : {}) };
 }
 function jobUrl(config, job) { return config.backendUrl + '/api/jobs/' + encodeURIComponent(job.id); }
 function safeMessage(payload, fallback) {
@@ -121,7 +127,7 @@ export async function checkDeepgramAvailability() {
   try {
     const response = await fetch('/api/deepgram', { headers: { Accept: 'application/json' }, cache: 'no-store', signal: request.signal });
     const status = await response.json();
-    deepgramMaxUploadBytes = bounded(status?.maxUploadBytes, DEEPGRAM_DIRECT_UPLOAD_BYTES, DEEPGRAM_DIRECT_UPLOAD_BYTES, 100 * 1024 * 1024);
+    deepgramMaxUploadBytes = bounded(status?.maxUploadBytes, DEEPGRAM_DIRECT_UPLOAD_BYTES, DEEPGRAM_DIRECT_UPLOAD_BYTES, DEEPGRAM_MAX_UPLOAD_BYTES);
     return { configured: response.ok && status?.configured === true, maxUploadBytes: deepgramMaxUploadBytes };
   } catch {
     return { configured: false, maxUploadBytes: deepgramMaxUploadBytes };
@@ -309,7 +315,13 @@ async function cancelRemoteJob(config, job, signal) {
 }
 /** Explicit cancellation uses only this job's capability, never a global API key. */
 export async function cancelTranscriptionJob(job, { signal } = {}) {
-  return cancelRemoteJob(requiredConfiguration(), job, signal);
+  const secureJob = checkedJob(job);
+  if (secureJob.engine === 'deepgram') {
+    const request = scope(signal, 15_000);
+    try { return await deepgramUploadAction('cancelJob', { capability: secureJob.accessToken }, request.signal); }
+    finally { request.close(); }
+  }
+  return cancelRemoteJob(requiredConfiguration(), secureJob, signal);
 }
 async function performJob(start, options, resuming = false) {
   const config = requiredConfiguration();
@@ -343,43 +355,120 @@ async function deepgramUploadAction(action, data, signal) {
   return result;
 }
 
+async function startDeepgramJob(job, signal) {
+  // The server claims this capability once. Retrying a lost acknowledgement
+  // must retrieve that same job rather than purchase another transcription.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const request = scope(signal, 30_000);
+    try {
+      const payload = await deepgramUploadAction('start', { capability: job.accessToken }, request.signal);
+      if (payload.job) {
+        const accepted = checkedJob(payload.job);
+        if (accepted.engine !== 'deepgram' || accepted.id !== job.id || accepted.accessToken !== job.accessToken) {
+          throw failure('The service returned different transcription job details.', 'INVALID_JOB');
+        }
+      }
+      return;
+    } catch (error) {
+      if (signal.aborted) throw abortError();
+      const retryable = !error.status && !['INVALID_JOB', 'INVALID_RESPONSE'].includes(error.code) || [502, 503, 504].includes(error.status);
+      if (!retryable || attempt === 1) throw error;
+    } finally { request.close(); }
+    await delay(1500, signal);
+  }
+}
+
+async function deepgramJobStatus(job, config, signal, onProgress) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const request = scope(signal, config.requestTimeoutMs);
+    let response, payload, networkError;
+    try {
+      response = await fetch('/api/deepgram?job=1', {
+        headers: { Accept: 'application/json', Authorization: 'Bearer ' + job.accessToken },
+        cache: 'no-store', signal: request.signal,
+      });
+      payload = await response.json().catch(() => null);
+    } catch (error) { networkError = error; }
+    finally { request.close(); }
+    if (signal.aborted) throw abortError();
+    if (response?.ok) {
+      if (!payload || typeof payload.status !== 'string') throw failure('The service returned an unreadable job status.', 'INVALID_STATUS');
+      return payload;
+    }
+    const retryable = networkError || [408, 429, 500, 502, 503, 504].includes(response?.status);
+    if (!retryable || attempt === 2) {
+      if (networkError) throw failure('Connection was lost. Your transcription is saved; check its status to reconnect.', 'STATUS_NETWORK_ERROR');
+      throw statusError(response.status, payload, 'Deepgram');
+    }
+    emit(onProgress, { stage: 'transcribing', job, detail: 'Reconnecting to your transcription…' });
+    const retryAfter = Number(response?.headers.get('Retry-After'));
+    await delay(Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(30_000, retryAfter * 1000) : 1000 * 2 ** attempt, signal);
+  }
+}
+
+async function performDeepgramJob(job, config, { signal, onProgress } = {}) {
+  const secureJob = checkedJob(job);
+  const processing = scope(signal, config.deepgramProcessingTimeoutMs);
+  emit(onProgress, { stage: 'transcribing', job: secureJob, detail: 'Your recording is being transcribed. You can return to this page later.' });
+  try {
+    await startDeepgramJob(secureJob, processing.signal);
+    while (true) {
+      const payload = await deepgramJobStatus(secureJob, config, processing.signal, onProgress);
+      if (payload.status === 'completed') return payload.result;
+      if (payload.status === 'failed') throw failure(safeMessage(payload, 'The recording could not be transcribed.'), 'TRANSCRIPTION_FAILED');
+      if (payload.status === 'cancelled') {
+        const error = serverCancelledError();
+        error.message = 'Stopped waiting. Deepgram may still finish the request.';
+        error.stoppedWaiting = true;
+        throw error;
+      }
+      if (!['processing', 'queued'].includes(payload.status)) throw failure('The service returned an unknown job status.', 'INVALID_STATUS');
+      await delay(config.deepgramPollMs, processing.signal);
+    }
+  } catch (error) {
+    if (processing.timedOut()) {
+      // Retain the job capability for a later status check. A local wait deadline
+      // is not evidence that the provider stopped processing the recording.
+      throw failure('This recording is taking longer than expected. Check status to reconnect to the saved transcription.', 'DEEPGRAM_WAIT_TIMEOUT', 'TimeoutError');
+    }
+    if (signal?.aborted) throw abortError();
+    throw error;
+  } finally { processing.close(); }
+}
+
 async function transcribeLargeDeepgramFile(file, config, { signal, onProgress }) {
-  const upload = scope(signal, config.uploadTimeoutMs);
-  let capability;
+  const upload = scope(signal, config.deepgramUploadTimeoutMs);
+  let capability, submitted = false;
   try {
     const contentType = file.type || 'application/octet-stream';
     const authorized = await deepgramUploadAction('authorize', { contentType, size: file.size }, upload.signal);
     capability = authorized.capability;
+    const job = checkedJob(authorized.job);
+    if (job.engine !== 'deepgram' || job.accessToken !== capability) throw failure('The upload authorization did not include a valid job.', 'INVALID_JOB');
     const { put } = await import('@vercel/blob/client');
     await put(authorized.pathname, file, {
-      access: 'private', token: authorized.clientToken, contentType, abortSignal: upload.signal,
+      access: 'private', token: authorized.clientToken, contentType, multipart: true, abortSignal: upload.signal,
       onUploadProgress: ({ percentage }) => emit(onProgress, { stage: 'uploading', percent: percentage, detail: 'Uploading recording…' }),
     });
     upload.signal.throwIfAborted();
     upload.close();
-    emit(onProgress, { stage: 'transcribing', detail: 'Waiting for Deepgram to return the transcript…' });
-    const processing = scope(signal, 300_000);
-    try { return await deepgramUploadAction('transcribe', { capability }, processing.signal); }
-    catch (error) {
-      if (processing.timedOut()) throw failure('Deepgram did not return a transcript in time.', 'PROVIDER_TIMEOUT');
-      throw error;
-    }
-    finally { processing.close(); }
+    // Persist ownership before submission: a lost HTTP response or refresh can
+    // safely resume the same capability without uploading the recording again.
+    submitted = true;
+    return await performDeepgramJob(job, config, { signal, onProgress });
   } catch (error) {
-    if (capability) void deepgramUploadAction('cancel', { capability }, AbortSignal.timeout(10_000)).catch(() => {});
+    if (capability && !submitted) void deepgramUploadAction('cancel', { capability }, AbortSignal.timeout(10_000)).catch(() => {});
     if (upload.timedOut()) throw failure('The upload took too long. Try again with a faster connection.', 'UPLOAD_TIMEOUT');
     if (signal?.aborted) throw abortError();
     throw error;
-  } finally {
-    upload.close();
-  }
+  } finally { upload.close(); }
 }
 
 export function transcribeFile(file, options = {}) {
   if (!file || typeof file.arrayBuffer !== 'function' || !Number.isFinite(file.size) || file.size <= 0) return Promise.reject(failure('Choose a non-empty audio or video file.', 'INVALID_FILE'));
   const config = runtimeConfiguration();
   if (config.provider === 'deepgram') {
-    if (file.size > deepgramMaxUploadBytes) return Promise.reject(failure(`This version supports files up to ${deepgramMaxUploadBytes / 1024 ** 2} MiB.`, 'FILE_TOO_LARGE'));
+    if (file.size > deepgramMaxUploadBytes) return Promise.reject(failure(`This version supports files up to ${deepgramMaxUploadBytes >= 1024 ** 3 ? '1 GiB' : deepgramMaxUploadBytes / 1024 ** 2 + ' MiB'}.`, 'FILE_TOO_LARGE'));
     const result = file.size > DEEPGRAM_DIRECT_UPLOAD_BYTES
       ? transcribeLargeDeepgramFile(file, config, options)
       : uploadFile(file, config, options.signal || new AbortController().signal, options.onProgress, true);
@@ -393,5 +482,8 @@ export function transcribeFile(file, options = {}) {
 
 /** Resume an existing cloud job after refresh without asking for the audio again. */
 export function resumeTranscription(job, options = {}) {
+  if (job?.engine === 'deepgram') {
+    return performDeepgramJob(job, runtimeConfiguration(), options).then(value => normalizeTranscriptionResult(value, 'deepgram'));
+  }
   return performJob(async () => checkedJob(job), options, true);
 }

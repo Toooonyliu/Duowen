@@ -336,3 +336,27 @@ Validated the pages at desktop and 390 px widths, checked tab switching and keyb
 Expanded the AI Process page with a visual hero, an actual-app screenshot, clear author/agent roles, and five linked chapters: find the tool, make it run, put it online, refine the interface, and evaluate the result. Added a skill/engine/interface diagram, an evidence-based WhisperX debugging sequence, a more detailed Vercel/Deepgram flow with the pending large-file branch, and screenshots paired with concrete UI changes. Kept Tony’s own bug reports separate from reported playtest findings; technical research and build details are expandable.
 
 Checked claims against local validation evidence and the collaboration logs. Verified desktop and 390 px layouts, chapter links, disclosure controls, local links/assets, and console output. Fixed missing word spacing when desktop heading breaks disappear on mobile. Changes are isolated to ai-process.html and a new ai-process.css on codex/duowen-project-3 (fc0484c). The Design page, video decks, and app behavior were unchanged. No production deployment or main merge was performed.
+
+---
+
+## 22. Supporting recordings larger than 100 MiB (November 22, 2026)
+
+**Tony**
+
+> 我现在想要上传大于100MiB的文件转录，你能不能帮我提升这个权限https://duowen-sandbox-trial.vercel.app/#/upload
+
+**Codex clarification**
+
+> 你这次要上传的最大文件大约有多大？这会影响上传上限和等待时间的处理。
+
+**Tony**
+
+> 500 MiB–1 GiB
+
+**Codex**
+
+Confirmed the live 100 MiB limit came from application validation and authorization. Prepared a 1 GiB ceiling on the existing app branch, with private multipart browser uploads, a longer upload deadline, asynchronous Deepgram submission, authenticated callbacks and polling, refresh recovery, and explicit stop-waiting semantics. Preserved the direct path for small files and the old synchronous action for cached clients. Updated privacy copy to acknowledge temporary private storage of large uploads/results. Added deployment/retention notes and durable agent instructions; no account tier, billing settings, or secrets were changed.
+
+The production build and all 52 tests passed. Local upload UI checked at 1280 px and 390 px with mocked health: correct 1 GiB limit, no horizontal overflow, no console warnings/errors. An actual 5 MiB synthetic private multipart upload and cleanup succeeded against existing storage without requesting transcription. A browser attempt to select a sparse 1 GiB + 1 byte fixture stalled in automation; that browser boundary check is unverified, while client/server boundary tests passed using simulated sizes.
+
+Real signed-URL ingestion, the new live callback flow, and full 500 MiB–1 GiB transcription remain unverified. Callback payload/platform limits still constrain extremely long transcripts. Production deployment is pending Tony's approval under the earlier instruction to confirm production changes; main was not changed and no PR was opened.

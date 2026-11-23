@@ -301,3 +301,7 @@ Commit: this one.
 - The Studio Brainstorming sample is no longer shown or served by the live site, but it is still in the public repository and on the old GitHub Pages demo.
 - The Vercel access token that was pasted into chat should be revoked.
 - `design-qa.md` and `qa/` describe the interface as it was before this session.
+
+## Codex continuation — November 22, 2026
+
+The request to support 500 MiB–1 GiB uploads, the exact new prompts, implementation summary, and verified/unverified results are recorded in [Codex session log, entry 22](codex-session-log.md#22-supporting-recordings-larger-than-100-mib-november-22-2026). This continuation prepares the change on the existing app branch; production deployment still awaits Tony's approval.

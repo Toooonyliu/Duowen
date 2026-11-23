@@ -5,15 +5,32 @@
   "outputDirectory": "dist/client",
   "installCommand": "npm ci",
   "functions": {
-    "api/deepgram.js": { "maxDuration": 300, "supportsCancellation": true }
+    "api/deepgram.js": {
+      "maxDuration": 300,
+      "supportsCancellation": true
+    },
+    "api/deepgram-callback.js": {
+      "maxDuration": 60
+    }
   },
-  "crons": [{ "path": "/api/deepgram?cleanup=1", "schedule": "0 9 * * *" }],
+  "crons": [
+    {
+      "path": "/api/deepgram?cleanup=1",
+      "schedule": "0 9 * * *"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",
       "headers": [
-        { "key": "X-Content-Type-Options", "value": "nosniff" },
-        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" }
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        }
       ]
     }
   ]

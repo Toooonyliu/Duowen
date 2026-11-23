@@ -57,7 +57,7 @@ function transcriptionMode() {
     configured: status?.configured === true,
     checking: status === null,
     maxUploadBytes,
-    uploadLimit: `${maxUploadBytes / (1024 * 1024)} MiB`,
+    uploadLimit: maxUploadBytes >= 1024 ** 3 ? '1 GiB' : `${maxUploadBytes / (1024 * 1024)} MiB`,
     configurationError: status === null ? 'Checking whether Deepgram is available.' : 'Deepgram is unavailable. Reload the page to check again.',
   };
 }
@@ -337,7 +337,7 @@ function status(rec) {
     if(['cancelling','cancellation-unconfirmed'].includes(current.key))return {...current,detail:current.key==='cancelling'?'Waiting for service confirmation':'Retry cancellation or check status'};
     return {...current,detail:progressLabel(current) || current.detail};
   }
-  if (rec.transcription?.job?.accessToken && rec.transcription.cancelRequestedAt) return {key:rec.transcription.cancellationError?'cancellation-unconfirmed':'cancelling',label:rec.transcription.cancellationError?'Cancellation not confirmed':'Cancelling',detail:rec.transcription.cancellationError?'Retry cancellation or check status':'Waiting for WhisperX to stop'};
+  if (rec.transcription?.job?.accessToken && rec.transcription.cancelRequestedAt) return {key:rec.transcription.cancellationError?'cancellation-unconfirmed':'cancelling',label:rec.transcription.cancellationError?'Cancellation not confirmed':'Cancelling',detail:rec.transcription.cancellationError?'Retry cancellation or check status':rec.transcription?.engine==='deepgram'?'Waiting for the stop request to be confirmed':'Waiting for WhisperX to stop'};
   if (rec.status === 'error') return {key:'error',label:'Transcription failed',detail:'Open to retry'};
   if (rec.transcription?.stoppedWaiting) return {key:'cancelled',label:'Stopped waiting',detail:'Open to retry'};
   if (rec.status === 'cancelled') return {key:'cancelled',label:'Transcription cancelled',detail:'Open to resume'};
@@ -459,6 +459,9 @@ function providerDetails(mode) {
     <p>Provider billing may vary. Visitors are not charged.</p>
   </details>`;
 }
+function transcriptionPrivacy(mode) {
+  return `${mode.configured ? `Files are sent to ${esc(mode.label)} for transcription.${mode.engine==='deepgram'?' Large uploads and results are temporarily stored privately.':''}` : 'Audio and video uploads are unavailable.'} Your library and edits are saved in this browser.`;
+}
 function renderUpload() {
   const mode = transcriptionMode();
   const blocked = mode.engine==='deepgram' && !mode.configured;
@@ -472,7 +475,7 @@ function renderUpload() {
         <button type="button" class="button primary upload-choice" data-action="choose-upload" ${blocked?'disabled':''}>${icon('plus')}Choose a file</button>
         <p class="upload-formats">MP3, M4A, WAV, MP4, MOV and more${mode.uploadLimit && mode.configured ? ` · up to ${mode.uploadLimit} each` : ''} · several files at once is fine</p>
       </div>
-      <p class="upload-privacy">${icon('lock-key')}${mode.configured ? `Files are sent to ${esc(mode.label)} for transcription. Transcripts and edits stay in this browser.` : 'Audio and video uploads are unavailable.'}</p>
+      <p class="upload-privacy">${icon('lock-key')}${transcriptionPrivacy(mode)}</p>
       ${projectsMarkup()}
       ${recentMarkup()}
     </section>
@@ -485,12 +488,12 @@ function missingTranscript(rec, compact = false) {
   const failed=rec.status==='error';
   const deepgram=rec.transcription?.engine==='deepgram';
   const heading=failed ? 'Transcription could not finish' : rec.transcription?.stoppedWaiting ? 'Stopped waiting for Deepgram' : rec.status==='cancelled' ? 'Transcription cancelled' : deepgram ? 'Retry transcription' : 'Resume transcription';
-  const message=failed ? rec.transcription?.error || 'Please retry this recording or choose another audio format.' : deepgram ? 'Deepgram results are only available while the request is open. Retry with the original file.' : needsFile ? 'Choose the original audio once to continue. A transcript file is not needed.' : 'Your audio is still available. Resume when you are ready.';
+  const message=failed ? rec.transcription?.error || 'Please retry this recording or choose another audio format.' : deepgram ? (rec.transcription?.job?.accessToken?'Your transcription is saved. Check its status to reconnect.':'Retry with the original file. Deepgram may still finish an earlier request.') : needsFile ? 'Choose the original audio once to continue. A transcript file is not needed.' : 'Your audio is still available. Resume when you are ready.';
   return `<div class="missing-transcript ${compact?'is-compact':''}">${icon(failed?'warning-circle':needsFile?'link':'arrow-clockwise')}<div><h3>${heading}</h3><p>${esc(message)}</p><button type="button" class="button ${failed?'primary':'secondary'}" data-action="${needsFile?'reconnect':'retry-transcription'}" data-id="${esc(rec.id)}">${icon(needsFile?'file-audio':'arrow-clockwise')}${needsFile?'Choose original audio':'Retry transcription'}</button></div></div>`;
 }
 function processingVisual(rec) {
   const current=state.processing[rec.id] || status(rec);
-  if(['cancelling','cancellation-unconfirmed'].includes(current.key)) return `<div class="processing-heading">${current.key==='cancelling'?'<span class="loading-ring" aria-hidden="true"></span>':icon('warning-circle')}<h3 aria-live="polite">${esc(current.label)}</h3></div><p class="processing-description">${esc(rec.transcription.cancellationError || current.detail || 'Waiting for the service to confirm that processing has stopped.')}</p><p class="fine-print">The cloud job may still be running until cancellation is confirmed.</p>`;
+  if(['cancelling','cancellation-unconfirmed'].includes(current.key)) return `<div class="processing-heading">${current.key==='cancelling'?'<span class="loading-ring" aria-hidden="true"></span>':icon('warning-circle')}<h3 aria-live="polite">${esc(current.label)}</h3></div><p class="processing-description">${esc(rec.transcription.cancellationError || current.detail || 'Waiting for the service to confirm that processing has stopped.')}</p><p class="fine-print">${rec.transcription?.engine==='deepgram'?'Stopping waiting removes the stored result. Deepgram may still finish processing.':'The cloud job may still be running until cancellation is confirmed.'}</p>`;
   const known=Number.isFinite(current.percent), percent=known?Math.max(0,Math.min(100,current.percent)):null;
   return `<div class="processing-heading"><span class="loading-ring" aria-hidden="true"></span><h3 aria-live="polite">${esc(current.label)}</h3></div><p class="processing-description">${esc(current.detail || 'Your transcript will appear here as soon as it is ready.')}</p><div class="job-progress ${known?'':'is-indeterminate'}" role="progressbar" aria-label="${esc(current.label)}" ${known?'aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(percent)+'"':''}><span style="${known?'width:'+percent+'%':''}"></span></div><div class="job-progress-meta"><span>${esc(progressLabel(current) || (current.key==='queued'?'Waiting for a processing slot':'Processing your recording'))}</span></div>`;
 }
@@ -500,11 +503,11 @@ function processingMarkup(rec) {
 }
 function cancellationActions(rec) {
   const waiting=Boolean(rec.transcription?.cancelRequestedAt && rec.transcription?.job?.accessToken),requesting=Boolean(rec.transcription?.cancelRequestInFlight);
-  const stopWaiting=rec.transcription?.engine==='deepgram' && ['uploading','transcribing'].includes(rec.status);
-  return `<button type="button" class="quiet-link" data-action="cancel-transcription" data-id="${esc(rec.id)}" ${requesting?'disabled':''}>${icon(requesting?'circle-notch':'x')}${requesting?'Requesting cancellation':waiting?'Retry cancellation':stopWaiting?'Stop waiting':'Cancel transcription'}</button>${waiting?`<button type="button" class="quiet-link" data-action="retry-transcription" data-id="${esc(rec.id)}">${icon('arrow-clockwise')}Check status</button>`:''}`;
+  const stopWaiting=rec.transcription?.engine==='deepgram';
+  return `<button type="button" class="quiet-link" data-action="cancel-transcription" data-id="${esc(rec.id)}" ${requesting?'disabled':''}>${icon(requesting?'circle-notch':'x')}${requesting?(stopWaiting?'Stopping waiting':'Requesting cancellation'):waiting?(stopWaiting?'Retry stop request':'Retry cancellation'):stopWaiting?'Stop waiting':'Cancel transcription'}</button>${waiting?`<button type="button" class="quiet-link" data-action="retry-transcription" data-id="${esc(rec.id)}">${icon('arrow-clockwise')}Check status</button>`:''}`;
 }
 function cancellationRetention(rec) {
-  if (rec.transcription?.engine==='deepgram') return 'Keep this page open until the transcript is ready. If you stop waiting, Deepgram may still finish the request.';
+  if (rec.transcription?.engine==='deepgram') return rec.transcription?.job?.accessToken?'You can switch views or refresh during processing; this transcription will reconnect automatically. If you stop waiting, Deepgram may still finish the request.':rec.status==='transcribing'?'Keep this page open until the transcript is ready. If you stop waiting, Deepgram may still finish the request.':'Keep this page open until the audio finishes uploading.';
   return rec.transcription?.job?.accessToken?'You can switch views or refresh. This cloud job will reconnect automatically.':'You can leave this view. Keep this page open until the audio finishes uploading.';
 }
 function hasNotes(rec) { const notes = rec.notes || {}; return Boolean(notes.summary?.length || notes.actions?.length || notes.decisions?.length); }
@@ -788,7 +791,7 @@ function renderDialog() {
   let content = '';
   if (d.type === 'info') {
     const mode=transcriptionMode();
-    content=dialogFrame('About Duowen',`<p class="dialog-lead">Listen, find the moment, and make the transcript yours.</p><div class="info-feature">${icon('waveform')}<div><h3>Your recordings, your library</h3><p>Only recordings you add appear here. Each one gets a timestamped transcript with speakers you can rename.</p></div></div><div class="info-feature">${icon('lock-key')}<div><h3>Audio & privacy</h3><p>${mode.configured?`Audio and video are sent to ${esc(mode.label)} for transcription.`:'Audio and video uploads are unavailable.'} Your transcript and edits are saved in this browser.</p></div></div>${providerDetails(mode)}<div class="info-feature">${icon('sparkle')}<div><h3>Automatic, with clear feedback</h3><p>New recordings are transcribed automatically. Processing states reflect the actual job. Speaker separation is shown only when the service returns it; saved names do not perform voice matching.</p></div></div><p class="fine-print">Recordings, transcripts and edits are kept in this browser only. Clearing site data removes them.</p>`,
+    content=dialogFrame('About Duowen',`<p class="dialog-lead">Listen, find the moment, and make the transcript yours.</p><div class="info-feature">${icon('waveform')}<div><h3>Your recordings, your library</h3><p>Only recordings you add appear here. Each one gets a timestamped transcript with speakers you can rename.</p></div></div><div class="info-feature">${icon('lock-key')}<div><h3>Audio & privacy</h3><p>${transcriptionPrivacy(mode)}</p></div></div>${providerDetails(mode)}<div class="info-feature">${icon('sparkle')}<div><h3>Automatic, with clear feedback</h3><p>New recordings are transcribed automatically. Processing states reflect the actual job. Speaker separation is shown only when the service returns it; saved names do not perform voice matching.</p></div></div><p class="fine-print">Clearing site data removes your saved library and edits from this browser.</p>`,
       '<button class="quiet-link" data-action="confirm-reset">' + icon('trash') + 'Clear library</button><button class="button primary" data-action="close-dialog">Done</button>');
   } else if (d.type === 'speaker') {
     const speaker=speakerById(rec,d.speakerId);
@@ -986,7 +989,7 @@ function queueTranscription(rec,file,{resumeJob=null}={}) {
   if(file)localFiles.set(rec.id,file);transcriptionJobs.set(rec.id,job);transcriptionQueue.push(job);
   const previous=rec.transcription;
   const cancelling=Boolean(resumeJob && previous?.cancelRequestedAt);
-  rec.status=cancelling?(previous.cancellationError?'cancellation-unconfirmed':'cancelling'):'queued';rec.transcription={status:rec.status,stage:rec.status,engine:resumeJob?'whisperx':mode.engine,queuedAt:resumeJob && previous?.queuedAt || Date.now(),...(resumeJob?{job:resumeJob,startedAt:previous?.startedAt,...(cancelling?{cancelRequestedAt:previous.cancelRequestedAt,cancellationError:previous.cancellationError}:{})}:{})};
+  rec.status=cancelling?(previous.cancellationError?'cancellation-unconfirmed':'cancelling'):'queued';rec.transcription={status:rec.status,stage:rec.status,engine:resumeJob?(resumeJob.engine || 'whisperx'):mode.engine,queuedAt:resumeJob && previous?.queuedAt || Date.now(),...(resumeJob?{job:resumeJob,startedAt:previous?.startedAt,...(cancelling?{cancelRequestedAt:previous.cancelRequestedAt,cancellationError:previous.cancellationError}:{})}:{})};
   state.processing[rec.id]=cancelling?{key:rec.status,label:previous.cancellationError?'Cancellation not confirmed':'Cancelling',detail:previous.cancellationError || 'Checking the cloud job for confirmation.'}:{key:'queued',label:'Queued',detail:activeTranscription?'Waiting for the previous recording to finish.':'Preparing to start transcription.'};
   persist();refreshTranscriptionViews(rec,true);pumpTranscriptionQueue();
 }
@@ -1003,9 +1006,9 @@ async function pumpTranscriptionQueue() {
     if(!alive())return;
     const cancelling=Boolean(rec.transcription?.cancelRequestedAt || progress.stage==='cancelling');
     const stage=cancelling?(rec.transcription?.cancellationError?'cancellation-unconfirmed':'cancelling'):activeStages.has(progress.stage)?progress.stage:'transcribing';
-    rec.status=stage;rec.transcription={...rec.transcription,status:cancelling?stage:'processing',stage,startedAt,...(cancelling?{cancelRequestedAt:rec.transcription?.cancelRequestedAt || Date.now()}:{}),...(progress.job?{job:{id:progress.job.id,accessToken:progress.job.accessToken}}:{})};
+    rec.status=stage;rec.transcription={...rec.transcription,status:cancelling?stage:'processing',stage,startedAt,...(cancelling?{cancelRequestedAt:rec.transcription?.cancelRequestedAt || Date.now()}:{}),...(progress.job?{job:{id:progress.job.id,accessToken:progress.job.accessToken,...(progress.job.engine?{engine:progress.job.engine}:{})}}:{})};
     if(progress.job)persist();
-    state.processing[rec.id]={key:stage,label:labels[stage],detail:cancelling?rec.transcription.cancellationError || 'Waiting for WhisperX to confirm that processing has stopped.':progress.detail || '',startedAt,
+    state.processing[rec.id]={key:stage,label:rec.transcription.engine==='deepgram' && stage==='cancelling'?'Stopping waiting':labels[stage],detail:cancelling?rec.transcription.cancellationError || (rec.transcription.engine==='deepgram'?'Stopping waiting and removing the stored job result.':'Waiting for WhisperX to confirm that processing has stopped.'):progress.detail || '',startedAt,
       ...(!cancelling && Number.isFinite(progress.percent)?{percent:Math.max(0,Math.min(100,progress.percent))}:{}),
       ...(!cancelling && Number.isFinite(progress.etaSeconds)?{etaSeconds:progress.etaSeconds}:{})};
     refreshTranscriptionViews(rec);
@@ -1031,7 +1034,7 @@ async function pumpTranscriptionQueue() {
   } catch(error) {
     if(!alive())return;
     const hasRemoteJob=Boolean(rec.transcription?.job?.accessToken),cancelled=error.code==='SERVER_CANCELLED' || error.cancellationConfirmed===true || rec.transcription?.cancelRequestedAt && ['HTTP_404','HTTP_410'].includes(error.code);
-    if(cancelled || error.name==='AbortError' && !hasRemoteJob)confirmTranscriptionCancellation(rec);
+    if(cancelled || error.name==='AbortError' && !hasRemoteJob)confirmTranscriptionCancellation(rec,error.stoppedWaiting===true);
     else if(hasRemoteJob && !['TRANSCRIPTION_FAILED','NO_SPEECH','HTTP_404','HTTP_410','INVALID_RESULT'].includes(error.code) && (rec.transcription.cancelRequestedAt || error.name==='AbortError' || error.code==='TRANSCRIPTION_TIMEOUT')) {
       const detail='The service has not confirmed that processing stopped. Check your connection, then retry cancellation or check status.';
       rec.status='cancellation-unconfirmed';rec.transcription={...rec.transcription,status:rec.status,stage:rec.status,cancelRequestedAt:rec.transcription.cancelRequestedAt || Date.now(),cancellationError:detail};
@@ -1064,11 +1067,11 @@ async function cancelTranscription(rec) {
   }
   if(rec.transcription.cancelRequestInFlight)return false;
   rec.status='cancelling';rec.transcription={...rec.transcription,status:'cancelling',stage:'cancelling',cancelRequestedAt:rec.transcription.cancelRequestedAt || Date.now(),cancelRequestInFlight:true};delete rec.transcription.cancellationError;
-  state.processing[rec.id]={key:'cancelling',label:'Cancelling',detail:'Sending the cancellation request to WhisperX.'};persist();refreshTranscriptionViews(rec,true);
+  state.processing[rec.id]={key:'cancelling',label:remote.engine==='deepgram'?'Stopping waiting':'Cancelling',detail:remote.engine==='deepgram'?'Stopping waiting and removing the stored job result.':'Sending the cancellation request to WhisperX.'};persist();refreshTranscriptionViews(rec,true);
   try {
     const result=await cancelTranscriptionJob(remote);
     if(recordById(rec.id)!==rec || rec.transcription?.job?.id!==remote.id || rec.transcription?.job?.accessToken!==remote.accessToken)return !rec.transcription?.job?.accessToken;
-    if(['cancelled','deleted'].includes(result?.status)){confirmTranscriptionCancellation(rec);return true;}
+    if(['cancelled','deleted'].includes(result?.status)){confirmTranscriptionCancellation(rec,result.stoppedWaiting===true || remote.engine==='deepgram');return true;}
     if(result?.status!=='cancelling')throw new Error('The service did not confirm the cancellation request.');
     delete rec.transcription.cancelRequestInFlight;state.processing[rec.id]={key:'cancelling',label:'Cancelling',detail:'WhisperX accepted cancellation. Waiting for processing to stop.'};persist();
     if(!transcriptionJobs.has(rec.id))queueTranscription(rec,null,{resumeJob:remote});
@@ -1076,7 +1079,7 @@ async function cancelTranscription(rec) {
     return false;
   } catch(error) {
     if(recordById(rec.id)!==rec || !rec.transcription?.job?.accessToken)return true;
-    if(['HTTP_404','HTTP_410'].includes(error.code)){confirmTranscriptionCancellation(rec);return true;}
+    if(['HTTP_404','HTTP_410'].includes(error.code)){confirmTranscriptionCancellation(rec,remote.engine==='deepgram');return true;}
     const detail='The cancellation request could not be confirmed. The cloud job may still be processing. Retry cancellation or check status.';
     rec.status='cancellation-unconfirmed';rec.transcription={...rec.transcription,status:rec.status,stage:rec.status,cancellationError:detail};delete rec.transcription.cancelRequestInFlight;
     state.processing[rec.id]={key:rec.status,label:'Cancellation not confirmed',detail};persist();refreshTranscriptionViews(rec,true);notify('Cancellation not confirmed. You can retry or check status.');return false;

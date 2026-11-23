@@ -1,5 +1,12 @@
 # Prototype Instructions
 
+## Large recording uploads (November 22, 2026)
+
+- The requested Deepgram upload ceiling is 1 GiB per file. Keep browser validation, upload authorization, and the advertised server limit consistent.
+- Large recordings upload directly to private Blob storage in parts; the server passes an exact-file, expiring read URL to Deepgram and receives an authenticated completion callback. Keep audio and callback capabilities out of logs, URL navigation, and source control.
+- A Deepgram stop action stops waiting and cleans up retained data; it cannot promise cancellation of a request the provider already accepted. Preserve the engine on saved jobs so refresh/resume uses the correct backend.
+- Before changing upload, callback, cleanup, or deployment behavior, read `deployment/deepgram-large-uploads.md` for the flow, release checks, and remaining live-verification requirements. Production deployment requires Tony’s explicit approval; include `VITE_TRANSCRIPTION_PROVIDER=deepgram` at build time.
+
 ## Product decisions
 
 The user asked (2026-11) for the interaction and reading experience to follow the calm, low-friction feel of Wispr Flow. That direction now leads; `design/reference-library.png` and `design/visual-spec.json` describe the earlier mineral/petrol look and remain only as the source of the petrol accent. Current rules:
