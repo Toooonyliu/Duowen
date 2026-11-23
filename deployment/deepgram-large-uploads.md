@@ -33,7 +33,7 @@ Preview deployments currently lack the production-only Deepgram/cron secrets and
 ## Verification before deployment
 
 - `npm ci` and `VITE_TRANSCRIPTION_PROVIDER=deepgram npm run build` passed. Build retains the existing large-chunk warning.
-- `node --test tests/*.test.mjs`: 52 passed. Covers 1 GiB boundaries with simulated file sizes, multipart configuration, resume, cancellation races, callback authentication, idempotence, cleanup, and existing exports/WhisperX behavior. These are not live 1 GiB transfers.
+- `node --test tests/*.test.mjs`: 56 passed. Covers 1 GiB boundaries with simulated file sizes, multipart configuration, resume, cancellation races, callback authentication, idempotence, cleanup, and existing exports/WhisperX behavior. Fault tests cover atomic claim/job persistence and concurrent starts. These are not live 1 GiB transfers.
 - Actual existing production storage: authorized, privately uploaded a 5 MiB synthetic disposable object using multipart, then successfully cleaned it up. No transcription was requested and no private media was used.
 - Local upload UI with mocked health checked at 1280 px and 390 px: 1 GiB label, no horizontal overflow, no console warnings/errors. The browser automation failed while selecting a sparse 1 GiB + 1 byte test file; UI rejection of that real-size fixture is not verified. Automated client/server boundary checks passed.
 - Still unverified: real signed-URL retrieval by Deepgram, live callback completion, refresh during a live async job, and a complete 500 MiB–1 GiB transcription. Production has not been updated by this change.

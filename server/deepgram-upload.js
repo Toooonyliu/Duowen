@@ -103,10 +103,10 @@ export function createBlobUploadHandler(blob = BLOB_SDK) {
     return json({ pathname, clientToken, capability, job: { id: grant.id, accessToken: capability, engine: 'deepgram' } });
   }
 
-  async function claim(path, token) {
+  async function claim(path, token, body = 'consumed') {
     const abortSignal = AbortSignal.timeout(7000);
     try {
-      await blob.put(path, 'consumed', { access: 'private', token, allowOverwrite: false, addRandomSuffix: false, abortSignal });
+      await blob.put(path, body, { access: 'private', token, allowOverwrite: false, addRandomSuffix: false, abortSignal });
       return true;
     } catch (error) {
       // Distinguish an existing claim from a storage failure without relying on error message text.
@@ -200,10 +200,25 @@ export function createBlobUploadHandler(blob = BLOB_SDK) {
     return json({ ...state, job: { id: grant.id, accessToken: capability, engine: 'deepgram' } }, 202);
   }
 
+  async function readJob(folder, token) {
+    // Metadata is part of the atomic claim, so a claimed upload always has a
+    // readable status and deadline. Keep reading older /job objects as well.
+    const previous = await readJson(folder + '/job', token);
+    if (previous) return previous;
+    try {
+      const claimed = await readJson(folder + '/claim', token);
+      return claimed?.kind === 'async-job' ? claimed : null;
+    } catch (error) {
+      // Legacy synchronous uploads use the non-JSON marker "consumed".
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }
+  }
+
   async function jobState(grant, token) {
     const folder = grantPath(grant);
     if (await objectHead(folder + '/cancelled', token)) return { status: 'cancelled', stoppedWaiting: true };
-    const job = await readJson(folder + '/job', token);
+    const job = await readJob(folder, token);
     if (!job) return null;
     const result = await readJson(folder + '/result', token);
     if (await objectHead(folder + '/cancelled', token)) return { status: 'cancelled', stoppedWaiting: true };
@@ -233,11 +248,11 @@ export function createBlobUploadHandler(blob = BLOB_SDK) {
     // Exact-file read permission is sent only to Deepgram; no audio crosses the function.
     const signedToken = await blob.issueSignedToken({ token, pathname: folder + '/recording', operations: ['get'], validUntil: deadline, abortSignal: AbortSignal.timeout(10_000) });
     const { presignedUrl } = await blob.presignUrl(signedToken, { operation: 'get', pathname: folder + '/recording', access: 'private', useCache: false, validUntil: deadline });
-    if (!await claim(folder + '/claim', token)) {
+    const job = JSON.stringify({ kind: 'async-job', startedAt: Date.now(), deadline });
+    if (!await claim(folder + '/claim', token, job)) {
       const state = await jobState(grant, token);
       return state ? jobResponse(grant, capability, state) : failure(409, 'UPLOAD_ALREADY_USED', 'This upload is already being submitted or was cancelled. Check its status shortly.');
     }
-    await writeOnce(folder + '/job', { startedAt: Date.now(), deadline }, token);
     // A concurrent stop-waiting request must prevent a newly scheduled submission.
     if (await objectHead(folder + '/cancelled', token)) return jobResponse(grant, capability, { status: 'cancelled', stoppedWaiting: true });
     try {
@@ -281,7 +296,7 @@ export function createBlobUploadHandler(blob = BLOB_SDK) {
     if (!grant) return failure(403, 'CALLBACK_INVALID', 'Callback authorization is invalid or expired.');
     const folder = grantPath(grant);
     try {
-      const job = await readJson(folder + '/job', token);
+      const job = await readJob(folder, token);
       if (!job) return failure(404, 'JOB_NOT_FOUND', 'No submitted transcription was found.');
       if (await objectHead(folder + '/cancelled', token)) {
         await removeRecording(folder + '/recording', token);

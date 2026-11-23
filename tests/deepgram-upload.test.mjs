@@ -208,3 +208,67 @@ test('completed results survive duplicate callbacks after the processing deadlin
   assert.equal((await f.callback(providerPayload)).status, 204);
   assert.equal((await (await f.status(grant)).json()).status, 'completed');
 });
+
+test('submission metadata is atomic with its claim; a separate job-write failure cannot orphan it', async () => {
+  const f = fixture(), grant = await f.authorized();
+  f.hooks.beforePut = async path => { if (path.endsWith('/job')) throw new Error('Injected job-metadata write failure'); };
+  const response = await f.act({ action: 'start', capability: grant.capability }, { start: f.start });
+  assert.equal(response.status, 202);
+  assert.equal(f.calls.some(([operation, path]) => operation === 'put' && path.endsWith('/job')), false);
+  const metadata = JSON.parse(f.objects.get(grant.pathname.replace('/recording', '/claim')).body);
+  assert.equal(metadata.kind, 'async-job');
+  assert.ok(metadata.deadline > metadata.startedAt);
+  assert.equal((await f.status(grant)).status, 200);
+  await f.act({ action: 'start', capability: grant.capability }, { start: f.start });
+  assert.equal(f.submissions(), 1);
+});
+
+test('an atomic claim write failure leaves the upload safely retryable', async () => {
+  const f = fixture(), grant = await f.authorized();
+  f.hooks.beforePut = async path => {
+    if (path.endsWith('/claim')) { f.hooks.beforePut = null; throw new Error('Injected claim storage outage'); }
+  };
+  assert.equal((await f.act({ action: 'start', capability: grant.capability }, { start: f.start })).status, 503);
+  assert.equal(f.submissions(), 0);
+  assert.equal((await f.status(grant)).status, 404);
+  assert.equal((await f.act({ action: 'start', capability: grant.capability }, { start: f.start })).status, 202);
+  assert.equal((await f.status(grant)).status, 200);
+  assert.equal(f.submissions(), 1);
+});
+
+test('concurrent start requests share one atomic job and only one provider submission', async () => {
+  const f = fixture(), grant = await f.authorized();
+  let release, entered = 0;
+  const barrier = new Promise(resolve => { release = resolve; });
+  f.hooks.beforePut = async path => {
+    if (!path.endsWith('/claim')) return;
+    if (++entered === 2) release();
+    await barrier;
+  };
+  const responses = await Promise.all([
+    f.act({ action: 'start', capability: grant.capability }, { start: f.start }),
+    f.act({ action: 'start', capability: grant.capability }, { start: f.start }),
+  ]);
+  assert.deepEqual(responses.map(response => response.status), [202, 202]);
+  assert.equal(f.submissions(), 1);
+  assert.equal((await (await f.status(grant)).json()).status, 'processing');
+});
+
+test('a lost atomic-write acknowledgement retains a readable bounded job without duplicate submissions', async t => {
+  const f = fixture(), grant = await f.authorized();
+  f.hooks.beforePut = async path => {
+    if (!path.endsWith('/claim')) return;
+    f.hooks.beforePut = null;
+    // The storage service committed the object, but its acknowledgement was lost.
+    const startedAt = Date.now();
+    const body = JSON.stringify({ kind: 'async-job', startedAt, deadline: startedAt + 30 * 60 * 1000 });
+    f.objects.set(path, { body, size: body.length, contentType: 'application/json' });
+    throw new Error('Lost storage acknowledgement');
+  };
+  assert.equal((await f.act({ action: 'start', capability: grant.capability }, { start: f.start })).status, 202);
+  assert.equal((await (await f.status(grant)).json()).status, 'processing');
+  assert.equal(f.submissions(), 0);
+  const now = Date.now(); t.mock.method(Date, 'now', () => now + 31 * 60 * 1000);
+  assert.equal((await (await f.status(grant)).json()).status, 'failed');
+  assert.equal(f.objects.has(grant.pathname), false);
+});
